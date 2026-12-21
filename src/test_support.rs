@@ -43,8 +43,6 @@ impl MockResponse {
 
 pub(crate) type ResponseHandler = dyn Fn(usize, &str) -> MockResponse + Send + Sync + 'static;
 
-static CRYPTO_PROVIDER_INIT: std::sync::Once = std::sync::Once::new();
-
 /// A random-port, self-signed HTTPS server for transport-level client tests.
 pub(crate) struct MockHttpsServer {
     address: SocketAddr,
@@ -56,21 +54,20 @@ pub(crate) struct MockHttpsServer {
 
 impl MockHttpsServer {
     pub(crate) fn new(handler: Arc<ResponseHandler>) -> Self {
-        CRYPTO_PROVIDER_INIT.call_once(|| {
-            if let Err(e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-                eprintln!("Warning: failed to install aws-lc-rs default crypto provider: {e:?}");
-            }
-        });
         let certified = generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("test certificate generation should succeed");
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
         let tls_config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![certified.cert.der().clone()], private_key)
-                .expect("test TLS configuration should be valid"),
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("test TLS protocol versions should be valid")
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], private_key)
+            .expect("test TLS configuration should be valid"),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -225,5 +222,45 @@ impl Drop for MockHttpsServer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MockHttpsServer, MockResponse};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn mock_https_server_serves_tls_over_localhost() {
+        let server = MockHttpsServer::new(Arc::new(|_, request| {
+            if request.starts_with("GET /health?") {
+                MockResponse::json(200, r#"{"status":"ok"}"#)
+            } else {
+                MockResponse::json(404, r#"{"status":"not found"}"#)
+            }
+        }));
+
+        let url = server.url();
+        assert!(url.starts_with("https://localhost:"));
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .expect("test reqwest client should build");
+
+        let response = client
+            .get(format!("{url}/health?check=1"))
+            .send()
+            .await
+            .expect("TLS request to MockHttpsServer should succeed");
+
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.text().await.expect("response body should read"),
+            r#"{"status":"ok"}"#
+        );
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(server.request_count_for_path("/health"), 1);
     }
 }
